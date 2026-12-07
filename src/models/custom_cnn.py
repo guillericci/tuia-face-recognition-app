@@ -1,4 +1,9 @@
-"""CNN custom para embeddings faciales (Modelo A). Entrada: (B, 3, 112, 112) normalizada con preprocess.py."""
+"""CNN custom para embeddings faciales (Modelo A). Entrada: (B, 3, 112, 112) normalizada con preprocess.py.
+
+- FaceCNN       : extractor de embeddings (lo que se exporta y usa la app).
+- FaceClassifier: FaceCNN + capa lineal sobre N identidades. Solo se usa para entrenar con
+                  softmax / cross-entropy; después se descarta y se conserva `backbone`.
+"""
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -49,6 +54,19 @@ class FaceCNN(nn.Module):
                 nn.init.kaiming_normal_(m.weight, mode="fan_out", nonlinearity="relu")
 
     def forward(self, x, normalize=True):
-        """normalize=True -> embedding L2 (inferencia / evaluación). False -> logit previo, para la loss."""
+        """normalize=True  -> embedding normalizado L2 (inferencia / evaluación / ONNX).
+        normalize=False -> embedding sin normalizar: es la entrada del clasificador durante el entrenamiento."""
         z = self.embed(self.features(x))
         return F.normalize(z, dim=1) if normalize else z
+
+
+class FaceClassifier(nn.Module):
+    """FaceCNN + Linear(emb_dim, n_classes). Devuelve logits para CrossEntropyLoss.
+    El embedding que se usa en la app es la capa previa al clasificador: `self.backbone`."""
+    def __init__(self, n_classes, **cnn_kwargs):
+        super().__init__()
+        self.backbone = FaceCNN(**cnn_kwargs)
+        self.head = nn.Linear(self.backbone.emb_dim, n_classes)
+
+    def forward(self, x):
+        return self.head(self.backbone(x, normalize=False))
