@@ -7,12 +7,11 @@ import numpy as np
 from insightface.utils import face_align
 
 
-def build_detector(det_thresh: float = 0.5, det_size: tuple = (320, 320), model_name: str = "buffalo_l"):
+def build_detector(det_thresh: float = 0.5, det_size: tuple = (320, 320),providers=("CPUExecutionProvider",), ctx_id=-1, model_name: str = "buffalo_l"):
     """SCRFD de InsightFace, solo el módulo de detección (cajas + 5 landmarks)."""
     from insightface.app import FaceAnalysis
-    app = FaceAnalysis(name=model_name, allowed_modules=["detection"],
-                       providers=["CPUExecutionProvider"])
-    app.prepare(ctx_id=-1, det_thresh=det_thresh, det_size=det_size)
+    app = FaceAnalysis(name=model_name, allowed_modules=["detection"], providers=list(providers))
+    app.prepare(ctx_id=ctx_id, det_thresh=det_thresh, det_size=det_size)
     return app
 
 
