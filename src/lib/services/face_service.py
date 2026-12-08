@@ -10,6 +10,8 @@ import torch
 import onnxruntime
 from lib.schemas import EmbeddingRecord, FaceDetection, PredictResult, AlignedFace
 from lib.storage.base import EmbeddingStoreProtocol
+from lib.face_pipeline import build_detector, build_detector_from_file, detect_boxes, align_from_box
+from lib.preprocess import bgr_to_chw
 import os 
 import logging
 
@@ -30,6 +32,7 @@ class FaceService:
         det_input_size: int = 640,
         min_face_size: int = 20,
         align_margin: float = 0.5,
+        det_pad_frac: float = 0.5,
     ) -> None:
         self.store = store
         self.similarity_metric = similarity_metric
@@ -41,9 +44,16 @@ class FaceService:
         self.det_input_size = det_input_size
         self.min_face_size = min_face_size
         self.align_margin = align_margin
+        self.det_pad_frac = det_pad_frac
         self.detector: any = self._load_detector(detector_path)
 
         os.makedirs(self.output_path, exist_ok=True)
+
+        # Inferencia de prueba: verifica el modelo y deja registrada la dimensión del embedding
+        dummy = AlignedFace(bbox=None, keypoints=None,
+                            image=np.zeros((self.face_size, self.face_size, 3), dtype=np.uint8))
+        self.embedding_dim = len(self.extract_embedding_from_face(dummy))
+        logger.info(f"Model loaded from {model_path} | embedding dim = {self.embedding_dim}")
 
     @staticmethod
     def _clip_xyxy(
@@ -88,9 +98,17 @@ class FaceService:
         (InsightFace, OpenCV YuNet, MTCNN, etc.) and configure it with
         self.det_score_threshold and self.det_input_size.
         """
+        # El detector es SCRFD de InsightFace (el mismo de la notebook 1).
+        # Con DETECTOR_MODEL_NAME (det_10g.onnx en models/) se carga desde el archivo;
+        # sin él, se usa el paquete buffalo_l, que InsightFace descarga en ~/.insightface.
+        det_size = (int(self.det_input_size), int(self.det_input_size))
         if detector_path is None:
-            return None
-        return self._load_model(detector_path)
+            logger.info("DETECTOR_MODEL_NAME not set: using InsightFace buffalo_l package")
+            return build_detector(float(self.det_score_threshold), det_size)
+        if not Path(detector_path).exists():
+            raise ValueError(f"Detector path does not exist: {detector_path}")
+        logger.info(f"Loading SCRFD detector from {detector_path} | input size {det_size}")
+        return build_detector_from_file(detector_path, float(self.det_score_threshold), det_size)
 
     def _load_image(self, source_path: str) -> np.ndarray:
         image = cv2.imread(source_path)
@@ -112,8 +130,16 @@ class FaceService:
         """
         Each box is (x1, y1, x2, y2) in pixels (InsightFace convention).
         Return a list of tuples with the coordinates of the faces detected in the image.
+
+        Igual que en la notebook 1: se agrega un margen negro (DET_PAD_FRAC) antes de detectar
+        para que las caras pegadas al borde tengan contexto. El detector ya descarta scores
+        menores a DET_SCORE_THRESHOLD; acá se descartan cajas con lado < MIN_FACE_SIZE.
+        Las cajas vuelven ordenadas de mayor a menor área.
         """
-        raise NotImplementedError("Not implemented")
+        h, w = image.shape[:2]
+        boxes = detect_boxes(self.detector, image, pad_frac=float(self.det_pad_frac),
+                             min_face_size=int(self.min_face_size))
+        return [self._clip_xyxy(int(x1), int(y1), int(x2), int(y2), h, w) for x1, y1, x2, y2 in boxes]
 
 
     def align_face(
@@ -122,15 +148,46 @@ class FaceService:
         """
         Crop using box (x1, y1, x2, y2) and run FaceAnalysis on the crop.
         Return an AlignedFace object.
+
+        Misma alineación que el entrenamiento (face_pipeline.align_from_box): recorte con
+        margen ALIGN_MARGIN, re-detección de los 5 landmarks y transformación de similitud
+        a la plantilla ArcFace de FACE_SIZE x FACE_SIZE. Los keypoints quedan relativos a la
+        esquina superior izquierda de la caja (el frontend les suma x1, y1).
         """
-        raise NotImplementedError("Not implemented")
+        x1, y1, x2, y2 = (int(v) for v in box)
+        res = align_from_box(self.detector, image, (x1, y1, x2, y2),
+                             margin=float(self.align_margin), face_size=int(self.face_size))
+        if res is not None:
+            return AlignedFace(bbox=[x1, y1, x2, y2], keypoints=res["keypoints"], image=res["image"])
+
+        # Caso raro (0 de 17.221 en la notebook 1): no se re-detectan landmarks dentro de la caja.
+        # Se usa el recorte sin alinear para no perder el rostro; el frontend dibuja solo la caja.
+        logger.warning(f"Landmarks not found for box {box}: using unaligned crop")
+        crop = cv2.resize(image[y1:y2, x1:x2], (self.face_size, self.face_size), interpolation=cv2.INTER_LINEAR)
+        return AlignedFace(bbox=[x1, y1, x2, y2], keypoints=None, image=crop)
 
     def extract_embedding_from_face(self, face: AlignedFace) -> list[float]:
         """
         Extract embedding from face.
         Return a list of floats representing the embedding of the face.
+
+        Mismo preprocesamiento que el entrenamiento (lib/preprocess.py): BGR -> RGB,
+        (x - 127.5) / 127.5, HWC -> CHW y dimensión de batch. Se normaliza L2 a la salida
+        (w600k_r50.onnx no devuelve el embedding normalizado).
         """
-        raise NotImplementedError("Not implemented")
+        x = bgr_to_chw(face.image)[None]                         # (1, 3, H, W) float32
+        if isinstance(self.model, onnxruntime.InferenceSession):
+            input_name = self.model.get_inputs()[0].name
+            emb = self.model.run(None, {input_name: x})[0][0]
+        else:                                                    # modelo .pth completo
+            self.model.eval()
+            with torch.no_grad():
+                emb = self.model(torch.from_numpy(x))[0].cpu().numpy()
+        emb = np.asarray(emb, dtype=np.float64).reshape(-1)
+        norm = np.linalg.norm(emb)
+        if norm > 0:
+            emb = emb / norm
+        return emb.astype(float).tolist()
         
     def _cosine(self, a: np.ndarray, b: np.ndarray) -> float:
         denom = np.linalg.norm(a) * np.linalg.norm(b)
