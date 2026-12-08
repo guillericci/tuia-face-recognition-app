@@ -16,10 +16,10 @@ def build_train_aug(p_geom=0.7, seed=None):
         A.ToGray(p=0.1),
         A.OneOf([
             A.GaussianBlur(blur_limit=(3, 5)),
-            A.Downscale(scale_range=(0.4, 0.8)),
+            A.Downscale(scale_range=(0.5, 0.9)),
         ], p=0.3),
-        A.GaussNoise(std_range=(0.02, 0.06), p=0.2),
+        A.GaussNoise(std_range=(0.02, 0.05), p=0.2),
         A.ImageCompression(quality_range=(50, 95), p=0.3),
-        A.CoarseDropout(num_holes_range=(1, 2), hole_height_range=(0.15, 0.3),
-                        hole_width_range=(0.15, 0.3), fill=0, p=0.3),
+        A.CoarseDropout(num_holes_range=(1, 1), hole_height_range=(0.1, 0.2),
+                        hole_width_range=(0.1, 0.2), fill=0, p=0.2),
     ], seed=seed)
