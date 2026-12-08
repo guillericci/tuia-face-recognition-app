@@ -1,4 +1,3 @@
-
 """Pipeline de detección + alineación compartido entre las notebooks y face_service.py.
 Convención: toda imagen es un np.ndarray BGR uint8 (como devuelve cv2.imread)."""
 from __future__ import annotations
@@ -13,6 +12,31 @@ def build_detector(det_thresh: float = 0.5, det_size: tuple = (320, 320),provide
     app = FaceAnalysis(name=model_name, allowed_modules=["detection"], providers=list(providers))
     app.prepare(ctx_id=ctx_id, det_thresh=det_thresh, det_size=det_size)
     return app
+
+
+class SCRFDDetector:
+    """SCRFD cargado desde un archivo .onnx, con la misma interfaz `get()` que
+    FaceAnalysis(allowed_modules=["detection"]). Reproduce FaceAnalysis.get sin el resto
+    de los módulos, así detect_boxes y align_from_box funcionan igual con ambos."""
+
+    def __init__(self, model):
+        self.det_model = model
+
+    def get(self, img: np.ndarray, max_num: int = 0):
+        from insightface.app.common import Face
+        bboxes, kpss = self.det_model.detect(img, max_num=max_num, metric="default")
+        return [Face(bbox=bboxes[i, 0:4], kps=None if kpss is None else kpss[i], det_score=bboxes[i, 4])
+                for i in range(bboxes.shape[0])]
+
+
+def build_detector_from_file(model_path, det_thresh: float = 0.5, det_size: tuple = (320, 320),
+                             providers=("CPUExecutionProvider",), ctx_id=-1) -> SCRFDDetector:
+    """Mismo detector que build_detector (det_10g.onnx de buffalo_l), pero leído de un archivo
+    local: la app no depende de descargar el paquete de InsightFace al arrancar."""
+    from insightface.model_zoo import get_model
+    model = get_model(str(model_path), providers=list(providers))
+    model.prepare(ctx_id=ctx_id, input_size=tuple(det_size), det_thresh=det_thresh)
+    return SCRFDDetector(model)
 
 
 def clip_xyxy(x1, y1, x2, y2, h, w):
